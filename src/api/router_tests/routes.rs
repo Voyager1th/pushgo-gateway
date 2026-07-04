@@ -1,0 +1,670 @@
+use super::*;
+use crate::{
+    routing::{DeviceChannelType, derive_private_device_id},
+    storage::DeviceRouteRecordRow,
+};
+
+#[tokio::test]
+async fn thing_scoped_event_route_returns_not_found() {
+    let state = build_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/thing/thing-1/event/update")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(
+        response.headers().get("x-request-id").is_some(),
+        "404 responses should carry request ids"
+    );
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should be readable");
+    let value = serde_json::from_slice::<Value>(&body).expect("response should be valid JSON");
+    assert_eq!(
+        value.get("error_code").and_then(Value::as_str),
+        Some("route_not_found")
+    );
+}
+
+#[tokio::test]
+async fn thing_scoped_message_route_returns_not_found() {
+    let state = build_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/thing/thing-1/message")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn mqtt_private_device_without_active_receiver_is_accepted_without_private_outbox() {
+    let state = build_private_test_state().await;
+    let device_key = "mqtt-router-outbox-device";
+    let password = "mqtt-router-password";
+    let route = DeviceRouteRecord {
+        platform: Platform::MQTT,
+        channel_type: DeviceChannelType::Private,
+        provider_token: None,
+        updated_at: chrono::Utc::now().timestamp(),
+    };
+    state
+        .device_registry
+        .restore_route(device_key, route.clone())
+        .expect("mqtt route restore should succeed");
+    state
+        .store
+        .upsert_device_route(&DeviceRouteRecordRow::from_registry_record(
+            device_key, &route,
+        ))
+        .await
+        .expect("mqtt route should persist");
+    let outcome = state
+        .store
+        .upsert_private_channel(None, Some("mqtt-router-outbox"), password)
+        .await
+        .expect("channel should be created");
+    let channel_id = crate::api::format_channel_id(&outcome.channel_id);
+    let device_id = derive_private_device_id(device_key);
+    state
+        .store
+        .private_subscribe_channel(outcome.channel_id, device_id)
+        .await
+        .expect("mqtt private subscription should persist");
+
+    let app = super::super::build_router(state.clone(), "<html>docs</html>");
+    let (status, _) = post_json(
+        app.clone(),
+        "/message",
+        json!({
+            "channel_id": channel_id,
+            "password": password,
+            "title": "channel message"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state
+            .store
+            .list_private_outbox(device_id, 16)
+            .await
+            .expect("outbox should list")
+            .len(),
+        0
+    );
+
+    for (path, payload) in [
+        (
+            "/message",
+            json!({
+                "channel_id": channel_id,
+                "password": password,
+                "thing_id": "thing-1",
+                "occurred_at": 1_700_000_000_000i64,
+                "title": "thing scoped message"
+            }),
+        ),
+        (
+            "/event/create",
+            json!({
+                "channel_id": channel_id,
+                "password": password,
+                "title": "event",
+                "status": "open",
+                "message": "event body",
+                "severity": "normal",
+                "event_time": 1_700_000_000_001i64
+            }),
+        ),
+        (
+            "/event/create",
+            json!({
+                "channel_id": channel_id,
+                "password": password,
+                "thing_id": "thing-1",
+                "title": "thing scoped event",
+                "status": "open",
+                "message": "thing scoped event body",
+                "severity": "normal",
+                "event_time": 1_700_000_000_002i64
+            }),
+        ),
+        (
+            "/thing/create",
+            json!({
+                "channel_id": channel_id,
+                "password": password,
+                "title": "thing",
+                "observed_at": 1_700_000_000_003i64
+            }),
+        ),
+    ] {
+        let (status, body) = post_json(app.clone(), path, payload).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{path} should be accepted by gateway without an active MQTT receiver: {body:?}"
+        );
+        assert!(
+            body.get("data")
+                .and_then(Value::as_object)
+                .is_some_and(|data| data.get("op_id").is_some()),
+            "{path} should return minimal send ack: {body:?}"
+        );
+    }
+
+    let outbox = state
+        .store
+        .list_private_outbox(device_id, 16)
+        .await
+        .expect("outbox should list after non-message dispatches");
+    assert_eq!(
+        outbox.len(),
+        0,
+        "mqtt receiver deliveries must not be persisted through private outbox"
+    );
+}
+
+#[tokio::test]
+async fn message_route_generates_new_op_and_entity_for_repeated_submit() {
+    let state = build_test_state().await;
+    let channel_id = seed_provider_channel_for_router_test(
+        &state,
+        "router-duplicate-message-device",
+        "router-duplicate-message",
+        "password-1234",
+        "router-duplicate-message-provider-token",
+        Platform::ANDROID,
+    )
+    .await
+    .to_string();
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let payload = json!({
+        "channel_id": channel_id,
+        "password": "password-1234",
+        "title": "deduped"
+    });
+
+    let (first_status, first_body) = post_json(app.clone(), "/message", payload.clone()).await;
+    let (second_status, second_body) = post_json(app, "/message", payload).await;
+
+    assert_eq!(first_status, StatusCode::OK, "first submit: {first_body:?}");
+    assert_eq!(
+        second_status,
+        StatusCode::OK,
+        "repeated submit: {second_body:?}"
+    );
+    let first_data = first_body
+        .get("data")
+        .and_then(Value::as_object)
+        .expect("first response should include data");
+    let second_data = second_body
+        .get("data")
+        .and_then(Value::as_object)
+        .expect("duplicate response should include data");
+    assert!(
+        first_data.get("accepted").is_none(),
+        "send response should not expose accepted flag"
+    );
+    assert!(
+        second_data.get("accepted").is_none(),
+        "send response should not expose accepted flag"
+    );
+    assert!(
+        first_data.get("channel_id").is_none(),
+        "send response should not echo channel_id"
+    );
+    assert!(
+        first_data.get("message_id") != second_data.get("message_id"),
+        "repeated submit should create a new semantic message id"
+    );
+    assert!(
+        first_data.get("op_id") != second_data.get("op_id"),
+        "repeated submit should create a new gateway op_id"
+    );
+}
+
+#[tokio::test]
+async fn message_route_rejects_sender_provided_op_id() {
+    let state = build_test_state().await;
+    let channel_id = seed_provider_channel_for_router_test(
+        &state,
+        "router-op-id-rejected-device",
+        "router-op-id-rejected",
+        "password-1234",
+        "router-op-id-rejected-provider-token",
+        Platform::ANDROID,
+    )
+    .await
+    .to_string();
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let payload = json!({
+        "channel_id": channel_id,
+        "password": "password-1234",
+        "op_id": "sender-provided-op",
+        "title": "must reject"
+    });
+
+    let (status, body) = post_json(app, "/message", payload).await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body:?}");
+    assert_eq!(
+        body.get("error_code").and_then(Value::as_str),
+        Some("op_id_not_allowed")
+    );
+}
+
+#[tokio::test]
+async fn send_status_route_returns_sender_facing_status_by_op_id() {
+    let state = build_test_state().await;
+    let channel_id = seed_provider_channel_for_router_test(
+        &state,
+        "router-send-status-device",
+        "router-send-status",
+        "password-1234",
+        "router-send-status-provider-token",
+        Platform::ANDROID,
+    )
+    .await
+    .to_string();
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let payload = json!({
+        "channel_id": channel_id,
+        "password": "password-1234",
+        "title": "status query"
+    });
+
+    let (submit_status, submit_body) = post_json(app.clone(), "/message", payload).await;
+    assert_eq!(
+        submit_status,
+        StatusCode::OK,
+        "submit response: {submit_body:?}"
+    );
+    let op_id = submit_body
+        .get("data")
+        .and_then(|data| data.get("op_id"))
+        .and_then(Value::as_str)
+        .expect("submit should return op_id");
+
+    let (status, body) = get_json(app, format!("/send_status/{op_id}").as_str()).await;
+
+    assert_eq!(status, StatusCode::OK, "status response: {body:?}");
+    let data = body
+        .get("data")
+        .and_then(Value::as_object)
+        .expect("status response should include data");
+    assert_eq!(data.get("op_id").and_then(Value::as_str), Some(op_id));
+    let status = data
+        .get("status")
+        .and_then(Value::as_str)
+        .expect("status should be present");
+    assert!(
+        matches!(status, "sent" | "partially_failed" | "failed"),
+        "unexpected sender-facing status: {status}"
+    );
+    assert_eq!(data.get("model").and_then(Value::as_str), Some("message"));
+    assert!(data.get("entity_id").and_then(Value::as_str).is_some());
+    assert!(data.get("channel_id").is_none());
+    assert!(data.get("dispatch_status").is_none());
+}
+
+#[tokio::test]
+async fn event_routes_still_match_after_contract_merge() {
+    let state = build_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    for path in ["/event/create", "/event/update", "/event/close"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .expect("request should build"),
+            )
+            .await
+            .expect("router should handle request");
+        assert_ne!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "{path} should be routed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn private_profile_route_is_not_available() {
+    let state = build_private_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/private/profile")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn private_ws_route_is_not_mounted_when_wss_transport_disabled() {
+    let state = build_private_without_wss_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/private/ws")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn gateway_profile_route_reports_private_disabled_when_private_module_off() {
+    let state = build_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/gateway/profile")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should be readable");
+    let value = serde_json::from_slice::<Value>(&body).expect("response should be valid JSON");
+    assert_eq!(
+        response_data(&value)
+            .get("private_channel_enabled")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert!(
+        response_data(&value).get("transport").is_none(),
+        "private disabled profile should not include transport hints"
+    );
+}
+
+#[tokio::test]
+async fn gateway_profile_route_reports_private_transport_when_enabled() {
+    let state = build_private_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/gateway/profile")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should be readable");
+    let value = serde_json::from_slice::<Value>(&body).expect("response should be valid JSON");
+    assert_eq!(
+        response_data(&value)
+            .get("private_channel_enabled")
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    assert!(
+        response_data(&value).get("transport").is_some(),
+        "private enabled profile should include transport hints"
+    );
+    assert_eq!(
+        response_data(&value)
+            .get("transport")
+            .and_then(|v| v.get("wss_url"))
+            .and_then(Value::as_str),
+        Some("wss://sandbox.pushgo.dev/private/ws")
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_private_metrics_route_is_absent() {
+    let state = build_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/diagnostics/private/metrics")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn diagnostics_private_memory_route_is_absent() {
+    let state = build_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/diagnostics/private/memory")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn channel_device_route_requires_device_key() {
+    let state = build_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/channel/device")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "platform": "ios",
+                        "channel_type": "private"
+                    }))
+                    .expect("payload should serialize"),
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn channel_subscribe_returns_structured_problem_with_zh_locale() {
+    let state = build_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let (status, body) = post_json_with_accept_language(
+        app,
+        "/channel/subscribe",
+        json!({
+            "device_key": "missing-device-key-001",
+            "channel_name": "demo-channel",
+            "password": "password-1234"
+        }),
+        Some("zh-CN, en;q=0.8"),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body.get("error_code").and_then(Value::as_str),
+        Some("device_key_not_found")
+    );
+    assert_eq!(
+        body.get("problem")
+            .and_then(|value| value.get("category"))
+            .and_then(Value::as_str),
+        Some("not_found")
+    );
+    assert_eq!(
+        body.get("problem")
+            .and_then(|value| value.get("localized_message"))
+            .and_then(Value::as_str),
+        Some("当前设备注册已失效，请重试。")
+    );
+    assert_eq!(
+        body.get("problem")
+            .and_then(|value| value.get("locale"))
+            .and_then(Value::as_str),
+        Some("zh-CN")
+    );
+}
+
+#[tokio::test]
+async fn channel_subscribe_accepts_apple_style_zh_hans_locale() {
+    let state = build_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let (status, body) = post_json_with_accept_language(
+        app,
+        "/channel/subscribe",
+        json!({
+            "device_key": "missing-device-key-001",
+            "channel_name": "demo-channel",
+            "password": "password-1234"
+        }),
+        Some("zh-Hans-CN, en-US;q=0.8"),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body.get("problem")
+            .and_then(|value| value.get("localized_message"))
+            .and_then(Value::as_str),
+        Some("当前设备注册已失效，请重试。")
+    );
+    assert_eq!(
+        body.get("problem")
+            .and_then(|value| value.get("locale"))
+            .and_then(Value::as_str),
+        Some("zh-CN")
+    );
+}
+
+#[tokio::test]
+async fn channel_subscribe_rejects_33rd_subscriber_with_structured_limit_error() {
+    let state = build_private_test_state().await;
+    let app = super::super::build_router(state, "<html>docs</html>");
+    let mut channel_id = String::new();
+    let mut first_device_key = String::new();
+
+    for index in 0..32 {
+        let (_status, register_body) = post_json(
+            app.clone(),
+            "/device/register",
+            json!({
+                "platform": "android"
+            }),
+        )
+        .await;
+        let device_key = response_string_field(&register_body, "device_key").to_string();
+        if index == 0 {
+            first_device_key = device_key.clone();
+        }
+
+        let payload = if index == 0 {
+            json!({
+                "device_key": device_key,
+                "channel_name": "subscriber-limit",
+                "password": "password-1234"
+            })
+        } else {
+            json!({
+                "device_key": device_key,
+                "channel_id": channel_id,
+                "password": "password-1234"
+            })
+        };
+        let (status, body) = post_json(app.clone(), "/channel/subscribe", payload).await;
+        assert_eq!(status, StatusCode::OK);
+        if index == 0 {
+            channel_id = response_string_field(&body, "channel_id").to_string();
+        }
+    }
+
+    let (status, _resubscribe_body) = post_json(
+        app.clone(),
+        "/channel/subscribe",
+        json!({
+            "device_key": first_device_key,
+            "channel_id": channel_id,
+            "password": "password-1234"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (_status, register_body) = post_json(
+        app.clone(),
+        "/device/register",
+        json!({
+            "platform": "android"
+        }),
+    )
+    .await;
+    let extra_device_key = response_string_field(&register_body, "device_key").to_string();
+    let (status, body) = post_json_with_accept_language(
+        app,
+        "/channel/subscribe",
+        json!({
+            "device_key": extra_device_key,
+            "channel_id": channel_id,
+            "password": "password-1234"
+        }),
+        Some("zh-CN, en;q=0.8"),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body.get("error_code").and_then(Value::as_str),
+        Some("channel_subscriber_limit_exceeded")
+    );
+    assert_eq!(
+        body.get("problem")
+            .and_then(|value| value.get("localized_message"))
+            .and_then(Value::as_str),
+        Some("该频道已达到 32 个订阅者上限，请先移除不再使用的设备。")
+    );
+}

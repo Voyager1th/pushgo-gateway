@@ -1,0 +1,319 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+
+use crate::{
+    app::{AppState, AuthMode, DeviceOperationGuards},
+    dispatch::DispatchChannels,
+    mcp::{McpConfig, McpState},
+    private::{PrivateConfig, PrivateState},
+    routing::{DeviceRegistry, DeviceRouteRecord},
+    runtime_config::GatewayRuntimeProfile,
+    runtime_counters::RuntimeCounterCollector,
+    storage::{MaintenanceCleanupConfig, Platform, Storage},
+};
+
+mod channel_sync;
+mod mcp;
+mod provider_ingress;
+mod routes;
+
+static TEST_DB_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+async fn build_test_state() -> AppState {
+    let unique_id = TEST_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let db_url = format!(
+        "sqlite:///tmp/pushgo-router-test-{}-{}-{}.db",
+        std::process::id(),
+        unique_id,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after epoch")
+            .as_nanos()
+    );
+    let store = Storage::new(Some(db_url.as_str()))
+        .await
+        .expect("sqlite test store should initialize");
+    let (dispatch, _receivers) = DispatchChannels::new();
+    let runtime_counters = RuntimeCounterCollector::spawn(store.clone());
+    AppState {
+        dispatch,
+        auth: AuthMode::Disabled,
+        private_channel_enabled: false,
+        public_base_url: Some(Arc::from("https://sandbox.pushgo.dev")),
+        device_registry: Arc::new(DeviceRegistry::new()),
+        device_operation_guards: Arc::new(DeviceOperationGuards::default()),
+        runtime_counters,
+        private_transport_profile: crate::app::PrivateTransportProfile {
+            quic_enabled: true,
+            quic_port: Some(443),
+            tcp_enabled: true,
+            tcp_port: 5223,
+            wss_enabled: true,
+            wss_port: 6666,
+            wss_path: Arc::from("/private/ws"),
+            ws_subprotocol: Arc::from("pushgo-private.v1"),
+            mqtt_enabled: false,
+            mqtt_port: None,
+            mqtt_tls_required: false,
+        },
+        private: None,
+        store,
+        mcp: None,
+    }
+}
+
+async fn build_mcp_test_state(auth: AuthMode) -> AppState {
+    let mut state = build_test_state().await;
+    state.auth = auth.clone();
+    let config = McpConfig {
+        bootstrap_http_addr: Arc::from("127.0.0.1:6666"),
+        public_base_url: Some(Arc::from("https://sandbox.pushgo.dev")),
+        access_token_ttl_secs: 900,
+        refresh_token_absolute_ttl_secs: 2592000,
+        refresh_token_idle_ttl_secs: 604800,
+        bind_session_ttl_secs: 600,
+        dcr_enabled: true,
+        predefined_clients: Vec::new(),
+    };
+    state.mcp = Some(Arc::new(
+        McpState::new(config, &auth, state.store.clone()).await,
+    ));
+    state
+}
+
+async fn seed_provider_channel_for_router_test(
+    state: &AppState,
+    device_key: &str,
+    alias: &str,
+    password: &str,
+    token: &str,
+    platform: Platform,
+) -> String {
+    let route = DeviceRouteRecord {
+        platform,
+        channel_type: crate::routing::DeviceChannelType::parse(platform.channel_type())
+            .expect("provider platform should map to provider channel type"),
+        provider_token: Some(token.to_string()),
+        updated_at: chrono::Utc::now().timestamp(),
+    };
+    state
+        .device_registry
+        .restore_route(device_key, route.clone())
+        .expect("provider route restore should succeed");
+    state
+        .store
+        .upsert_device_route(&crate::storage::DeviceRouteRecordRow::from_registry_record(
+            device_key, &route,
+        ))
+        .await
+        .expect("provider route should persist");
+    crate::api::format_channel_id(
+        &state
+            .store
+            .subscribe_channel_for_device_key(
+                None,
+                Some(alias),
+                password,
+                device_key,
+                token,
+                platform,
+            )
+            .await
+            .expect("provider channel seed should succeed")
+            .channel_id,
+    )
+}
+
+async fn build_private_test_state() -> AppState {
+    let mut state = build_test_state().await;
+    let registry = Arc::clone(&state.device_registry);
+    let runtime_counters = Arc::clone(&state.runtime_counters);
+    let private = Arc::new(PrivateState::new(
+        state.store.clone(),
+        test_private_config(),
+        registry,
+        runtime_counters,
+    ));
+    state.private_channel_enabled = true;
+    state.private = Some(private);
+    state
+}
+
+async fn build_private_without_wss_test_state() -> AppState {
+    let mut state = build_private_test_state().await;
+    state.private_transport_profile.wss_enabled = false;
+    state
+}
+
+fn test_private_config() -> PrivateConfig {
+    PrivateConfig {
+        runtime_profile: GatewayRuntimeProfile::Small,
+        private_quic_bind: None,
+        private_tcp_bind: None,
+        mqtt: None,
+        tcp_tls_enabled: false,
+        tcp_proxy_protocol: false,
+        private_tls_cert_path: None,
+        private_tls_key_path: None,
+        session_ttl_secs: 60,
+        grace_window_secs: 10,
+        max_pending_per_device: 16,
+        global_max_pending: 64,
+        pull_limit: 32,
+        ack_timeout_secs: 5,
+        fallback_max_attempts: 3,
+        fallback_max_backoff_secs: 60,
+        retransmit_window_secs: 30,
+        retransmit_max_per_window: 10,
+        retransmit_max_per_tick: 16,
+        retransmit_max_retries: 3,
+        hot_cache_capacity: 64,
+        default_ttl_secs: 60,
+        online_fast_path_enabled: true,
+        maintenance_cleanup: MaintenanceCleanupConfig::default(),
+        gateway_token: None,
+    }
+    .normalized()
+}
+
+async fn post_json(app: axum::Router, path: &str, payload: Value) -> (StatusCode, Value) {
+    post_json_with_accept_language(app, path, payload, None).await
+}
+
+async fn post_json_with_accept_language(
+    app: axum::Router,
+    path: &str,
+    payload: Value,
+    accept_language: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("host", "localhost");
+    if path == "/mcp" {
+        builder = builder.header("mcp-protocol-version", "2025-11-25");
+    }
+    if let Some(accept_language) = accept_language {
+        builder = builder.header("accept-language", accept_language);
+    }
+    let response = app
+        .oneshot(
+            builder
+                .body(Body::from(payload.to_string()))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should be readable");
+    let value = serde_json::from_slice::<Value>(&body).expect("response should be valid JSON");
+    (status, value)
+}
+
+async fn post_json_with_auth(
+    app: axum::Router,
+    path: &str,
+    payload: Value,
+    bearer: &str,
+) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .header("host", "localhost")
+                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header("mcp-protocol-version", "2025-11-25")
+                .body(Body::from(payload.to_string()))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should be readable");
+    let value = serde_json::from_slice::<Value>(&body).unwrap_or_else(|err| {
+        panic!(
+            "response should be valid JSON (status={}): {} | body={}",
+            status,
+            err,
+            String::from_utf8_lossy(&body)
+        )
+    });
+    (status, value)
+}
+
+async fn post_form(
+    app: axum::Router,
+    path: &str,
+    form: &str,
+) -> (StatusCode, header::HeaderMap, Vec<u8>) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("host", "localhost")
+                .body(Body::from(form.as_bytes().to_vec()))
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should be readable");
+    (status, headers, body.to_vec())
+}
+
+async fn get_json(app: axum::Router, path: &str) -> (StatusCode, Value) {
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(path)
+                .header("host", "localhost")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("router should handle request");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body should be readable");
+    let value = serde_json::from_slice::<Value>(&body).expect("response should be valid JSON");
+    (status, value)
+}
+
+fn response_data(body: &Value) -> &Value {
+    body.get("data")
+        .expect("response should contain data field for success path")
+}
+
+fn response_string_field<'a>(body: &'a Value, key: &str) -> &'a str {
+    response_data(body)
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("response.data.{key} should be a string"))
+}
